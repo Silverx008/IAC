@@ -1,0 +1,48 @@
+# --- Secrets & local config ---
+.env
+.env.*
+!.env.example
+.mcp.json
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+
+# --- Terraform ---
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+tfplan
+*.tfplan
+infra/terraform/**/plan.log
+infra/terraform/**/summary.md
+backend.hcl
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+# Lock files ARE committed for root stacks; ignore them for modules and labs.
+infra/terraform/modules/**/.terraform.lock.hcl
+labs/**/.terraform.lock.hcl
+labs/**/out/
+
+# --- Ansible (Phase 3+) ---
+*.retry
+.vault_pass*
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# --- Claude Code local overrides ---
+.claude/settings.local.json

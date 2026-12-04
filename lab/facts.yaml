@@ -1,0 +1,38 @@
+# =============================================================================
+# Lab facts — the interim Source of Truth (until NetBox takes over in Phase 4).
+#
+# Non-secret only. Terraform reads this file directly with yamldecode(), and
+# later phases (Ansible, NetBox seeding) read it too. Change a value here, and
+# every tool that consumes it follows. That is the core SoT idea.
+# =============================================================================
+
+naming:
+  prefix: iaclab # must match bootstrap var.prefix
+
+azure:
+  location: westeurope # must match bootstrap var.location; pick the region nearest you
+
+# --- Azure-level networking (Layer 3, routed by Azure) ------------------------
+network:
+  vnet:
+    name: lab
+    address_space: 10.42.0.0/16
+  subnets:
+    mgmt: # jump host / Ansible control node
+      prefix: 10.42.0.0/24
+    services: # NetBox and other shared services (Phase 4)
+      prefix: 10.42.1.0/24
+    proxmox: # nested Proxmox VE hosts (Phase 5)
+      prefix: 10.42.10.0/24
+
+# --- Proxmox-internal networking (Layer 2, lives INSIDE the Proxmox hosts) ----
+# Azure VNets do not carry 802.1Q tags or unknown MACs, so these VLANs exist only
+# on the VLAN-aware bridge inside Proxmox (vmbr1) and are routed by an
+# OPNsense/VyOS guest or Proxmox SDN. Used from Phase 5 onward.
+proxmox_internal:
+  bridge: vmbr1
+  vlans:
+    - { vid: 10, name: servers, prefix: 10.50.10.0/24 }
+    - { vid: 20, name: clients, prefix: 10.50.20.0/24 }
+    - { vid: 30, name: dmz, prefix: 10.50.30.0/24 }
+    - { vid: 99, name: transit, prefix: 10.50.99.0/24 }

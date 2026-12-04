@@ -1,0 +1,69 @@
+# Static checks. Needs no cloud credentials, runs on every push and PR.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    name: terraform fmt / validate / tflint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "~1.17"
+          terraform_wrapper: false
+
+      - name: fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: validate every root and module
+        run: |
+          set -euo pipefail
+          for dir in infra/terraform/bootstrap infra/terraform/environments/* infra/terraform/modules/* labs/*/starter; do
+            [ -d "$dir" ] || continue
+            echo "::group::validate $dir"
+            terraform -chdir="$dir" init -backend=false -input=false >/dev/null
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+      - uses: terraform-linters/setup-tflint@v6
+
+      - name: tflint
+        run: |
+          tflint --init
+          tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl"
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # avoids rate limits when downloading plugins
+
+  checkov:
+    name: checkov (security scan, advisory)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: infra/terraform
+          framework: terraform
+          quiet: true
+          soft_fail: true # learning mode: report findings, don't block. Tighten later.
+
+  harness:
+    name: harness (hooks, skills, shell)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: shellcheck
+        run: shellcheck .claude/hooks/*.sh scripts/*.sh tests/hooks/*.sh
+      - name: hook tests
+        run: tests/hooks/test-guard-commands.sh
+      - name: verify harness (structure only)
+        run: scripts/verify-harness.sh --ci

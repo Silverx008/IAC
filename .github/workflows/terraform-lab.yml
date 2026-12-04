@@ -1,0 +1,190 @@
+# Plans and applies infra/terraform/environments/lab against Azure.
+#
+#   pull_request        -> plan with the read-only "plan" identity, posted as a PR comment
+#   dispatch: plan      -> same plan on main (drift check), shown in the run summary
+#   dispatch: apply     -> plan (read-only identity) -> YOU approve the "azure-lab" environment
+#   dispatch: destroy      after reading that plan -> the exact saved plan is applied
+#
+# Needs the repository variables printed by the bootstrap stack. Until they
+# exist, the workflow skips itself with a notice (see docs/RUNBOOK-bootstrap.md).
+name: terraform-lab
+
+on:
+  pull_request:
+    paths:
+      - infra/terraform/environments/lab/**
+      - infra/terraform/modules/**
+      - lab/facts.yaml
+      - .github/workflows/terraform-lab.yml
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to do with the lab environment
+        type: choice
+        options: [plan, apply, destroy]
+        default: plan
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-lab
+  cancel-in-progress: false # never interrupt a running apply
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  ARM_USE_OIDC: "true"
+  ARM_USE_AZUREAD: "true"
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  TF_VAR_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  TF_VAR_lab_resource_group: ${{ vars.LAB_RESOURCE_GROUP }}
+  WORKDIR: infra/terraform/environments/lab
+
+jobs:
+  plan:
+    name: plan (${{ github.event_name == 'pull_request' && 'pr' || inputs.action }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC token exchange with Entra ID
+      pull-requests: write # plan comment
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID_PLAN }}
+    outputs:
+      ready: ${{ steps.ready.outputs.ready }}
+      has_changes: ${{ steps.plan.outputs.has_changes }}
+    steps:
+      - name: Check bootstrap variables
+        id: ready
+        run: |
+          if [ -z "${{ vars.AZURE_CLIENT_ID_PLAN }}" ] || [ -z "${{ vars.TFSTATE_STORAGE_ACCOUNT }}" ]; then
+            echo "::notice::Azure not bootstrapped yet. Skipping plan. See docs/RUNBOOK-bootstrap.md"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Refuse apply/destroy off main
+        if: github.event_name == 'workflow_dispatch' && inputs.action != 'plan' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::apply/destroy may only run from main (got ${{ github.ref }})"
+          exit 1
+
+      - uses: actions/checkout@v7
+        if: steps.ready.outputs.ready == 'true'
+
+      - uses: hashicorp/setup-terraform@v4
+        if: steps.ready.outputs.ready == 'true'
+        with:
+          terraform_version: "~1.17"
+          terraform_wrapper: false
+
+      - name: terraform init
+        if: steps.ready.outputs.ready == 'true'
+        working-directory: ${{ env.WORKDIR }}
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=lab.tfstate" \
+            -backend-config="use_azuread_auth=true"
+
+      - name: terraform plan
+        id: plan
+        if: steps.ready.outputs.ready == 'true'
+        working-directory: ${{ env.WORKDIR }}
+        run: |
+          set +e
+          extra=""
+          if [ "${{ inputs.action }}" = "destroy" ]; then extra="-destroy"; fi
+          terraform plan $extra -lock-timeout=5m -no-color -detailed-exitcode -out=tfplan > plan.log 2>&1
+          rc=$?
+          set -e
+          cat plan.log
+          if [ $rc -eq 1 ]; then exit 1; fi
+          echo "has_changes=$([ $rc -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          {
+            echo "## terraform plan: lab (${{ inputs.action || 'pull_request' }})"
+            echo '```'
+            grep -E '^(Plan:|No changes\.|Changes to Outputs:)|# .* (will|must) be' plan.log || true
+            echo '```'
+            echo "<details><summary>Full plan</summary>"
+            echo
+            echo '```'
+            tail -c 60000 plan.log
+            echo '```'
+            echo "</details>"
+          } > summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment plan on PR
+        if: github.event_name == 'pull_request' && steps.ready.outputs.ready == 'true'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- terraform-lab-plan -->';
+            const body = `${marker}\n${fs.readFileSync(process.env.WORKDIR + '/summary.md', 'utf8')}`;
+            const { data: comments } = await github.rest.issues.listComments({
+              ...context.repo, issue_number: context.issue.number, per_page: 100,
+            });
+            const existing = comments.find(c => c.body && c.body.startsWith(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            }
+
+      - name: Save plan for the apply job
+        if: github.event_name == 'workflow_dispatch' && inputs.action != 'plan' && steps.plan.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: tfplan-lab
+          path: ${{ env.WORKDIR }}/tfplan
+          retention-days: 1 # plan files can contain sensitive values
+
+  apply:
+    name: ${{ inputs.action }} (approved)
+    needs: plan
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.action != 'plan' &&
+      github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.ready == 'true' &&
+      needs.plan.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    environment: azure-lab # required reviewers: approve AFTER reading the plan job's summary
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID_APPLY }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "~1.17"
+          terraform_wrapper: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tfplan-lab
+          path: ${{ env.WORKDIR }}
+
+      - name: terraform init
+        working-directory: ${{ env.WORKDIR }}
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=lab.tfstate" \
+            -backend-config="use_azuread_auth=true"
+
+      - name: terraform apply (the exact reviewed plan)
+        working-directory: ${{ env.WORKDIR }}
+        run: terraform apply -lock-timeout=5m -no-color tfplan
